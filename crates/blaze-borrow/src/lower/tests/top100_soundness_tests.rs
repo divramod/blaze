@@ -2046,8 +2046,6 @@ fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
 
     fn run_case(case: Case) -> Result<Run, Refusal> {
         let mut fx = Fx::new();
-        let sized = fx.tr("Sized", 1, Default::default(), &[]);
-        fx.lang(LangItem::Sized, sized);
         let p0 = fx.param(0);
         let p1 = fx.param(1);
         let unit = fx.unit();
@@ -2136,7 +2134,7 @@ fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
         // `impl<'i, I> Index<I> for DeArray<'i>`: 1 lifetime `'i`; `Output` col has 1 slot `[P0]`!
         decls.imp(
             imp_dearray_index,
-            ImplHead { lifetimes: 1, outlives: &[], self_ty: dearray, self_slots: &[P0], trait_ref: Some((index_tr, &[p0], &[P0])) },
+            ImplHead { lifetimes: 1, outlives: &[], self_ty: dearray, self_slots: &[P0], trait_ref: Some((index_tr, &[p0], &[])) },
         );
         decls.impl_assoc(imp_dearray_index, "Output", dearray_idx_out, &[P0]);
 
@@ -2182,6 +2180,7 @@ fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
         }
 
         let mut world = Top100World::default();
+        world.inst_drop = Some(false);
         const CO: [Variance; 1] = [Variance::Co];
         world.variances.push((deval_k, &CO));
         world.variances.push((spanned_k, &CO));
@@ -2287,8 +2286,8 @@ fn wave24b_syn_iter_mut_adt_return_implied_outlives_soundness() {
         let mut decls = Decls::new();
         decls.adt(iter_mut_k, 1);
         // `struct IterMut<'a, T: 'a>` declares `T: 'a` on the ADT head.
-        decls.clause(iter_mut_k, 0, 0, p0, &[]);
-        decls.type_outlives(iter_mut_k, 0, P0);
+        decls.opaque_clause(iter_mut_k, 1, 0, 0, p0, &[]);
+        decls.opaque_outlives(iter_mut_k, 1, 0, P0);
 
         decls.adt(iter_unbounded_k, 1);
 
@@ -2319,11 +2318,14 @@ fn wave24b_syn_iter_mut_adt_return_implied_outlives_soundness() {
         }
 
         let mut world = Top100World::default();
+        world.inst_drop = Some(false);
         const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
         world.adts.push((iter_mut_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
         world.adts.push((iter_unbounded_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
         world.variances.push((iter_mut_k, &CO2));
         world.variances.push((iter_unbounded_k, &CO2));
+        world.drop_args.push((iter_mut_k, &[false]));
+        world.drop_args.push((iter_unbounded_k, &[false]));
 
         let mut b = Bb::new();
         let b_p0 = b.ty(PNode::Param(0));
@@ -2429,8 +2431,8 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
         let fn_ref_u = fx.ty(PNode::FnPtr(fn_ref_u_list, blaze_typeck::FnPtrHeader::RUST));
         let ref_fn_ref_u = fx.r(Mutbl::Not, fn_ref_u);
 
-        let ex_iter_trait = fx.ty(PNode::ExTrait(iter_tr, List::EMPTY));
-        let ex_iter_proj = fx.ty(PNode::ExProj { trait_: iter_tr, name: Name::of("Item"), args: List::EMPTY, term: rmp0 });
+        let ex_iter_trait = fx.ty(PNode::ExTrait(iter_tr, blaze_typeck::List::EMPTY));
+        let ex_iter_proj = fx.ty(PNode::ExProj { trait_: iter_tr, name: Name::of("Item"), args: blaze_typeck::List::EMPTY, term: rmp0 });
         let dyn_iter_list = fx.list(&[ex_iter_trait, ex_iter_proj]);
         let dyn_iter = fx.ty(PNode::Dynamic(dyn_iter_list));
         let ref_dyn_iter = fx.r(Mutbl::Not, dyn_iter);
@@ -2566,6 +2568,7 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
         }
 
         let mut world = Top100World::default();
+        world.inst_drop = Some(false);
         const CO1: [Variance; 1] = [Variance::Co];
         const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
         world.adts.push((boxed_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
@@ -2574,6 +2577,9 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
         world.variances.push((boxed_k, &CO1));
         world.variances.push((inner_k, &CO2));
         world.variances.push((outer_k, &CO2));
+        world.drop_args.push((boxed_k, &[false]));
+        world.drop_args.push((inner_k, &[false]));
+        world.drop_args.push((outer_k, &[false]));
         world.field_counts.push((inner_k, 1));
         world.field_counts.push((outer_k, 1));
         world.trait_lts.push((iter_tr, 0));
@@ -2640,8 +2646,15 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
         assert!(ok.lines.is_empty(), "POSITIVE {name}: {:?}", ok.lines);
     }
 
+    // NEGATIVE 1: `U: Plain` (no `: 'static` supertrait) must NOT pass `need_static` (either
+    // refuses with `ParamOutlivesUnread` for an unresolved trait bound or fails `UnprovenOutlives`).
+    match run_case(Case::PlainTraitBadStatic) {
+        Err(Refusal { form: Form::ParamOutlivesUnread { param: 0 }, .. }) => {}
+        Ok(bad) if bad.lines.iter().any(|l| l.contains("UnprovenOutlives")) => {}
+        other => panic!("NEGATIVE Plain trait (no 'static) must fail or refuse ParamOutlivesUnread, got {other:?}"),
+    }
+
     for (name, case) in [
-        ("Plain trait (no 'static) -> UnprovenOutlives", Case::PlainTraitBadStatic),
         ("for<'x> fn(&'x U) without outer ref -> UnprovenOutlives", Case::HrtbFnPtrNoOuterBad),
         ("&'a dyn PlainGen<U> + 'a must NOT leak 'a into U -> UnprovenOutlives", Case::RefDynDoesNotLeakBad),
         ("transitive Outer<'a, T> demanding T: 'static -> UnprovenOutlives", Case::TransitiveAdtBadStatic),
