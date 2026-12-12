@@ -6526,6 +6526,164 @@ fn main() {}
     }
 }
 
+/// End-to-end `front2` + `blaze-borrow` soundness tests for Wave 24B:
+/// 1. `syn@3.0.10` `src/punctuated.rs::empty_punctuated_iter_mut` (`dyn Sub<'a, T, Item = &'a mut T> + 'a`
+///    shadow dedup in `dyn_ty.rs` so `IterMut<'a, T: 'a>` lays its `HeadRegions` and implies `T: 'a`).
+/// 2. `toml@1.2.3+spec-1.1.0` `src/de/parser/dearray.rs::index` (lockstep resolved alias matching
+///    across bound impl type parameters in `blaze-borrow/src/relate.rs`).
+/// 3. Supertrait `U: Any -> U: 'static` and negative soundness controls.
+#[cfg(test)]
+mod wave24b_front2_param_outlives_soundness_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+use core::any::Any;
+use core::iter;
+use core::mem::ManuallyDrop;
+
+#[repr(transparent)]
+pub(crate) struct NoDrop<T: ?Sized>(ManuallyDrop<T>);
+
+impl<T> NoDrop<T> {
+    pub(crate) fn new(value: T) -> Self
+    where
+        T: TrivialDrop,
+    {
+        NoDrop(ManuallyDrop::new(value))
+    }
+}
+
+pub(crate) trait TrivialDrop {}
+impl<T> TrivialDrop for iter::Empty<T> {}
+
+pub struct IterMut<'a, T: 'a> {
+    inner: Box<NoDrop<dyn IterMutTrait<'a, T, Item = &'a mut T> + 'a>>,
+}
+
+trait IterMutTrait<'a, T: 'a>:
+    DoubleEndedIterator<Item = &'a mut T> + ExactSizeIterator<Item = &'a mut T>
+{
+}
+
+impl<'a, T, I> IterMutTrait<'a, T> for I
+where
+    T: 'a,
+    I: DoubleEndedIterator<Item = &'a mut T> + ExactSizeIterator<Item = &'a mut T> + 'a,
+{
+}
+
+pub fn syn_empty_punctuated_iter_mut<'a, T>() -> IterMut<'a, T> {
+    IterMut {
+        inner: Box::new(NoDrop::new(iter::empty())),
+    }
+}
+
+fn need_static<X: 'static>(_x: X) {}
+
+pub fn syn_iter_mut_bad_static<'a, T>(t: T) -> IterMut<'a, T> {
+    need_static(t);
+    IterMut {
+        inner: Box::new(NoDrop::new(iter::empty())),
+    }
+}
+
+pub struct Spanned<T>(pub T);
+pub enum DeValue<'i> {
+    Str(&'i str),
+}
+pub struct DeArray<'i> {
+    items: Vec<Spanned<DeValue<'i>>>,
+}
+impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i> {
+    type Output = I::Output;
+
+    fn index(&self, index: I) -> &Self::Output {
+        self.items.index(index)
+    }
+}
+
+pub fn toml_dearray_bad_lt<'a, 'b, 'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>>(
+    arr: &'a DeArray<'i>,
+    index: I,
+    _other: &'b u8,
+) -> &'b <DeArray<'i> as core::ops::Index<I>>::Output {
+    arr.items.index(index)
+}
+
+pub fn any_implies_static_ok<U: Any>(u: U) {
+    need_static(u);
+}
+
+pub fn unbounded_static_bad<U>(u: U) {
+    need_static(u);
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn syn_toml_and_any_param_outlives_e2e_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+        let files = [("/w24bsound/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "w24bsound", dir: "/w24bsound/", root: "/w24bsound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let find = |want: &str| {
+            bodies
+                .iter()
+                .find_map(|&(b, _)| match b {
+                    BodyRef::Free(k) => (names.item_text(k).and_then(|i| i.name) == Some(want)).then_some(b),
+                    BodyRef::Member { name, .. } => (name == want).then_some(b),
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {want}"))
+        };
+
+        // POSITIVE 1: `syn::punctuated::empty_punctuated_iter_mut` passes cleanly.
+        let (types, borrows) = world.check_borrows(find("syn_empty_punctuated_iter_mut"), alloc);
+        assert!(types.is_clean(), "syn_empty_punctuated_iter_mut types: {types:?}");
+        assert!(borrows.is_clean(), "syn_empty_punctuated_iter_mut borrows: {borrows:?}");
+
+        // POSITIVE 2: `toml::de::parser::dearray::DeArray::index` passes cleanly.
+        let (types, borrows) = world.check_borrows(find("index"), alloc);
+        assert!(types.is_clean(), "DeArray::index types: {types:?}");
+        assert!(borrows.is_clean(), "DeArray::index borrows: {borrows:?}");
+
+        // POSITIVE 3: `U: Any` implies `U: 'static`.
+        let (types, borrows) = world.check_borrows(find("any_implies_static_ok"), alloc);
+        assert!(types.is_clean(), "any_implies_static_ok types: {types:?}");
+        assert!(borrows.is_clean(), "any_implies_static_ok borrows: {borrows:?}");
+
+        // NEGATIVE 1: `IterMut<'a, T: 'a>` must NOT imply `T: 'static`.
+        let (types, bad_syn) = world.check_borrows(find("syn_iter_mut_bad_static"), alloc);
+        assert!(types.is_clean(), "syn_iter_mut_bad_static types: {types:?}");
+        assert!(bad_syn.refused.is_none(), "syn_iter_mut_bad_static refused: {bad_syn:?}");
+        assert!(bad_syn.findings.iter().any(|d| d.code == "E0310"), "syn_iter_mut_bad_static must fail E0310: {bad_syn:?}");
+
+        // NEGATIVE 2: unrelated return lifetime `'b` on `DeArray<'i>::items.index(index)` must fail borrowck.
+        let (types, bad_toml) = world.check_borrows(find("toml_dearray_bad_lt"), alloc);
+        assert!(types.is_clean(), "toml_dearray_bad_lt types: {types:?}");
+        assert!(!bad_toml.is_clean(), "toml_dearray_bad_lt must fail borrowck: {bad_toml:?}");
+
+        // NEGATIVE 3: unbounded `U` passed to `need_static` must fail E0310.
+        let (types, bad_u) = world.check_borrows(find("unbounded_static_bad"), alloc);
+        assert!(types.is_clean(), "unbounded_static_bad types: {types:?}");
+        assert!(bad_u.refused.is_none(), "unbounded_static_bad refused: {bad_u:?}");
+        assert!(bad_u.findings.iter().any(|d| d.code == "E0310"), "unbounded_static_bad must fail E0310: {bad_u:?}");
+    }
+}
+
 /// Regression and soundness tests for Wave 5 `front2` fixes:
 /// 1. Instantiated `PNode::Alias` structural drop-glue evaluator (`inst_needs_drop`):
 ///    - `Split<'_, &str>`, `SplitWhitespace<'_>`, and `Flatten<Take<slice::Iter<'_, Option<&T>>>>`
