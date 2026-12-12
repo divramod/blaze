@@ -5,6 +5,8 @@
 name: x86-linux-seed
 
 on:
+  push:
+    branches: [t460p-x86-seed]
   workflow_dispatch:
     inputs:
       seed:
@@ -115,7 +117,7 @@ jobs:
       - name: Publish the fork prerelease with SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.20261208.0-x86seed.${{ inputs.seed }}
+          TAG: v0.20261208.0-x86seed.${{ inputs.seed || github.run_number }}
         run: |
           set -euo pipefail
           cd out
