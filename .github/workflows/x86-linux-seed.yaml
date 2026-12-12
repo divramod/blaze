@@ -1,0 +1,126 @@
+# Fork-only seed (divramod/blaze, plan 979 D1): cross-build the tag's x86_64 Linux blaze on GitHub's
+# ubuntu-24.04-arm by the tag's own recipe (.github/scripts/release-build.sh), smoke it on x86-64 and
+# publish a fork prerelease in blaze's release layout. Stage 0 is the floor release of
+# .github/blaze-cli-version (aarch64 Linux), installed by .github/actions/blaze. No R2, no upstream secrets.
+name: x86-linux-seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "prerelease number N of v0.20261208.0-x86seed.N"
+        required: true
+        default: "1"
+        type: string
+
+concurrency:
+  group: x86-linux-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLAZE_RELEASE: "0.20261208.0"
+  RELEASE_TARGETS: "aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Stage 0 version
+        id: stage0
+        run: echo "version=$(tr -d '[:space:]' < .github/blaze-cli-version)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/blaze
+        with:
+          version: ${{ steps.stage0.outputs.version }}
+          warm-toolchain: "false"
+          need-clang: "true"
+          cache-store: "false"
+          save-store: "false"
+      - uses: ./.github/actions/script
+        with:
+          job: release
+          version: ${{ steps.stage0.outputs.version }}
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: Archive library and stage toolchain shelf
+        run: bash .github/scripts/release-build.sh prepare
+      - name: Build, verify and archive both Linux targets
+        run: bash .github/scripts/release-build.sh build
+      - name: Name the target CPU of the x86-64 build
+        run: |
+          set -euo pipefail
+          bin="target/release/x86_64-unknown-linux-gnu/blaze"
+          if objdump -d --no-show-raw-insn "$bin" | grep -qE '\b(zmm[0-9]+|k[0-7])\b'; then
+            echo "::error::x86-64 blaze uses AVX-512 registers; the T460p (Skylake) has none"
+            exit 1
+          fi
+          echo "x86-64 blaze: no AVX-512 instructions found" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blaze-x86seed
+          path: dist/blaze-v*-*-unknown-linux-gnu.tar.xz*
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke-x86_64:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NAME: blaze-v0.20261208.0-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: actions/download-artifact@v8
+        with:
+          name: blaze-x86seed
+          path: dist
+      - name: blaze --version and blaze check of a hello crate
+        run: |
+          set -euo pipefail
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+            [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != 0 ]]; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          (cd dist && sha256sum -c "$NAME.tar.xz.sha256")
+          BLAZE_ARCHIVE="$PWD/dist/$NAME.tar.xz" sh site/install.sh
+          export PATH="$HOME/.blaze/bin:$PATH"
+          blaze --version | tee -a "$GITHUB_STEP_SUMMARY"
+          hello="$RUNNER_TEMP/hello"
+          mkdir -p "$hello/src"
+          printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2021"\n' > "$hello/Cargo.toml"
+          printf 'fn main() { println!("hello"); }\n' > "$hello/src/main.rs"
+          (cd "$hello" && timeout -k 30 900 blaze check)
+          echo "blaze check of hello: green" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [build, smoke-x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: blaze-x86seed
+          path: out
+      - name: Publish the fork prerelease with SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.20261208.0-x86seed.${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          cd out
+          for f in *.tar.xz; do sha256sum -c "$f.sha256"; done
+          cat ./*.tar.xz.sha256 > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "$TAG" --notes "x86_64 and aarch64 Linux blaze 0.20261208.0, cross-built on ubuntu-24.04-arm by the tag's release recipe" \
+            ./*.tar.xz ./*.tar.xz.sha256 SHA256SUMS
