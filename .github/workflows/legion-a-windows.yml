@@ -3,7 +3,8 @@
 # the aarch64 Linux release of .github/blaze-cli-version) and publish it as the fork pre-release
 # v<version>-legiona, named as site/install.ps1 -Source github reads it (BLAZE_REPO=divramod/blaze).
 # No R2, no channels, no upstream secrets. The build runs in up to 3 rounds of
-# legion-a-windows-round.yml, each under the 6 h job cap, the store carried between them.
+# legion-a-windows-round.yml, each under the 6 h job cap, the store carried between them; round 1
+# may resume an earlier run's state (resume_run, resume_name; a push resumes run 49043534116).
 # Runs on a push of its branch (dispatch needs the workflow on the default branch) or by dispatch.
 name: legion-a-windows
 
@@ -21,12 +22,23 @@ on:
         required: true
         default: "0.20261212.0"
         type: string
+      resume_run:
+        description: "round 1 restores the state artifact of this run; empty starts fresh"
+        required: false
+        default: "49043534116"
+        type: string
+      resume_name:
+        description: "the state artifact's name in resume_run"
+        required: false
+        default: "legion-a-windows-state-1"
+        type: string
 
 concurrency:
-  group: legion-a-windows
+  group: legion-a-windows-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -54,6 +66,8 @@ jobs:
       round: 1
       last: 3
       version: ${{ needs.meta.outputs.version }}
+      resume-run: ${{ github.event_name == 'push' && '49043534116' || inputs.resume_run }}
+      resume-name: ${{ github.event_name == 'push' && 'legion-a-windows-state-1' || inputs.resume_name }}
 
   round-2:
     needs: [meta, round-1]

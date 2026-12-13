@@ -1,8 +1,9 @@
 # Fork-only (divramod/blaze, hal2 plan 978 D2): one round of legion-a-windows.yml's cross build.
 # GitHub's ubuntu-24.04-arm (4 vCPU for a public repo) builds blaze-cli twice (aarch64 by stage 0,
-# then x86_64-pc-windows-msvc by that build), more than one 6 h job. A round restores the previous
-# round's blaze store and target/release, runs release.yaml's build recipe under a time budget, and
-# on a timeout saves its state for the next round; any other failure is red.
+# then x86_64-pc-windows-msvc by that build), more than one 6 h job. A round sets up and prepares in a
+# fresh home, then restores the previous round's blaze store and target/release (round 1: the state
+# of an earlier run, resume-run), runs release.yaml's build recipe under a time budget, and on a
+# timeout saves its state for the next round; any other failure is red.
 name: legion-a-windows-round
 
 on:
@@ -20,6 +21,16 @@ on:
         description: "BLAZE_RELEASE stamped into the binaries and their asset names"
         required: true
         type: string
+      resume-run:
+        description: "round 1 only: the run id whose state artifact it restores; empty starts fresh"
+        required: false
+        default: ""
+        type: string
+      resume-name:
+        description: "round 1 only: the state artifact's name in resume-run"
+        required: false
+        default: ""
+        type: string
     outputs:
       done:
         description: "true when this round built, verified and uploaded the Windows assets"
@@ -29,6 +40,7 @@ on:
         value: ${{ jobs.round.outputs.resume }}
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -58,23 +70,24 @@ jobs:
         id: state
         env:
           ROUND: ${{ inputs.round }}
+          RESUME_RUN: ${{ inputs.resume-run }}
+          RESUME_NAME: ${{ inputs.resume-name }}
         run: |
           set -euo pipefail
+          from='' run=$GITHUB_RUN_ID
+          if (( ROUND > 1 )); then
+            from="legion-a-windows-state-$(( ROUND - 1 ))"
+          elif [[ -n "$RESUME_RUN" ]]; then
+            [[ -n "$RESUME_NAME" ]] || { echo "::error::resume-run $RESUME_RUN without resume-name"; exit 1; }
+            from=$RESUME_NAME run=$RESUME_RUN
+          fi
           {
             echo "dir=$RUNNER_TEMP/legion-a-windows-state"
-            echo "previous=legion-a-windows-state-$(( ROUND - 1 ))"
+            echo "from=$from"
+            echo "run=$run"
             echo "this=legion-a-windows-state-$ROUND"
           } >> "$GITHUB_OUTPUT"
-      - if: inputs.round > 1
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ steps.state.outputs.previous }}
-          path: ${{ steps.state.outputs.dir }}
-      - if: inputs.round > 1
-        name: Restore the previous round's blaze store and target/release
-        env:
-          STATE: ${{ steps.state.outputs.dir }}
-        run: bash .github/scripts/legion-a-windows-state.sh restore "$STATE"
+          echo "round $ROUND: restores '${from:-nothing}' of run $run" >> "$GITHUB_STEP_SUMMARY"
       - name: Stage 0 version
         id: stage0
         run: echo "version=$(tr -d '[:space:]' < .github/blaze-cli-version)" >> "$GITHUB_OUTPUT"
@@ -97,6 +110,18 @@ jobs:
           set -euo pipefail
           bash .github/scripts/release-build.sh prepare
           echo "round ${{ inputs.round }}: PINNED $(cat crates/blaze-toolchain/PINNED)" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.state.outputs.from != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.state.outputs.from }}
+          path: ${{ steps.state.outputs.dir }}
+          run-id: ${{ steps.state.outputs.run }}
+          github-token: ${{ github.token }}
+      - if: steps.state.outputs.from != ''
+        name: Restore the previous round's blaze store and target/release
+        env:
+          STATE: ${{ steps.state.outputs.dir }}
+        run: bash .github/scripts/legion-a-windows-state.sh restore "$STATE"
       - name: Build, verify and archive aarch64 Linux and x86_64 Windows
         id: build
         run: |
