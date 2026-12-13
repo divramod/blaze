@@ -1,0 +1,193 @@
+# Fork-only (divramod/blaze, hal2 plan 981 D4): cross-build blaze for x86_64-unknown-linux-gnu on
+# GitHub's ubuntu-24.04-arm by release.yaml's build recipe (.github/scripts/release-build.sh, stage 0
+# the aarch64 Linux release of .github/blaze-cli-version), smoke it on x86-64 and publish it as the
+# fork pre-release v<version>-x86linux.<run_number>. Assets: release-build.sh's single-file .gz
+# streams (install.sh with BLAZE_RELEASES), the sysroot bundle, and blaze-v<ver>-<target>.tar.xz (one
+# folder of the three programs: install.sh's BLAZE_ARCHIVE, hal2's blaze-t460p), all in SHA256SUMS.
+# No R2, no channels, no upstream secrets. The build runs in up to 3 rounds of
+# legion-b-x86-linux-round.yml, each under the 6 h job cap, the store carried between them.
+# Runs on a push of its branch (dispatch needs the workflow on the default branch) or by dispatch.
+name: legion-b-x86-linux
+
+on:
+  push:
+    branches: [legion-b-x86-linux]
+    paths:
+      - ".github/workflows/legion-b-x86-linux*.yml"
+      - ".github/scripts/legion-a-windows-state.sh"
+      - ".github/scripts/release-build.sh"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "upstream blaze version; the pre-release is v<version>-x86linux.<run_number>"
+        required: true
+        default: "0.20261127.0"
+        type: string
+
+concurrency:
+  group: legion-b-x86-linux
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        env:
+          VERSION: ${{ inputs.version || '0.20261127.0' }}
+          RUN: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::invalid version '$VERSION'"; exit 1; }
+          echo "version=$VERSION-x86linux.$RUN" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION-x86linux.$RUN" >> "$GITHUB_OUTPUT"
+          echo "pre-release v$VERSION-x86linux.$RUN of $GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+
+  round-1:
+    needs: [meta]
+    uses: ./.github/workflows/legion-b-x86-linux-round.yml
+    with:
+      round: 1
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  round-2:
+    needs: [meta, round-1]
+    if: needs.round-1.outputs.resume == 'true'
+    uses: ./.github/workflows/legion-b-x86-linux-round.yml
+    with:
+      round: 2
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  round-3:
+    needs: [meta, round-2]
+    if: always() && needs.round-2.outputs.resume == 'true'
+    uses: ./.github/workflows/legion-b-x86-linux-round.yml
+    with:
+      round: 3
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  smoke:
+    needs: [meta, round-1, round-2, round-3]
+    if: always() && (needs.round-1.outputs.done == 'true' || needs.round-2.outputs.done == 'true' || needs.round-3.outputs.done == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: legion-b-x86-linux-assets
+          path: out
+      - name: Check checksums, pack the tar.xz archive
+        run: |
+          set -euo pipefail
+          cd out
+          folder="blaze-$TAG-$TARGET"
+          mkdir -p "$RUNNER_TEMP/$folder"
+          for bin in blaze blaze-launcher blaze-fact-shim; do
+            base="$bin-$TAG-$TARGET"
+            sha256sum -c "$base.gz.sha256"
+            gzip -dc "$base.gz" > "$RUNNER_TEMP/$base"
+            (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/out/$base.sha256")
+            install -m 755 "$RUNNER_TEMP/$base" "$RUNNER_TEMP/$folder/$bin"
+          done
+          sha256sum -c "sysroot-$TAG-$TARGET.bzsb01.sha256"
+          tar -C "$RUNNER_TEMP" -cJf "$folder.tar.xz" "$folder"
+          sha256sum "$folder.tar.xz" > "$folder.tar.xz.sha256"
+          echo "BLAZE_DIR=$RUNNER_TEMP/$folder" >> "$GITHUB_ENV"
+      - name: No AVX-512 in the x86-64 programs (the T460p is a Skylake)
+        run: |
+          set -euo pipefail
+          for bin in blaze blaze-launcher blaze-fact-shim; do
+            # Captured first: grep -q on a pipe would end objdump by SIGPIPE under pipefail.
+            objdump -d --no-show-raw-insn "$BLAZE_DIR/$bin" > "$RUNNER_TEMP/$bin.asm"
+            if grep -qE '%(zmm[0-9]+|k[0-7])\b' "$RUNNER_TEMP/$bin.asm"; then
+              echo "::error::$bin uses AVX-512 registers; the T460p (Skylake) has none"
+              exit 1
+            fi
+            echo "$bin: x86-64 ELF, no AVX-512 instructions" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: install.sh of this tree, blaze --version, blaze check of a hello crate
+        run: |
+          set -euo pipefail
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+            [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != 0 ]]; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          BLAZE_ARCHIVE="$PWD/out/blaze-$TAG-$TARGET.tar.xz" sh site/install.sh --no-man --no-completions --yes
+          export PATH="$HOME/.blaze/bin:$PATH"
+          said=$(blaze --version)
+          echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$said" == "blaze $VERSION "* || "$said" == "blaze $VERSION" ]] || { echo "::error::blaze says '$said', not $VERSION"; exit 1; }
+          hello="$RUNNER_TEMP/hello"
+          mkdir -p "$hello/src"
+          printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2021"\n' > "$hello/Cargo.toml"
+          printf 'fn main() { println!("hello"); }\n' > "$hello/src/main.rs"
+          (cd "$hello" && timeout -k 30 900 blaze check)
+          echo "blaze check of hello: green" >> "$GITHUB_STEP_SUMMARY"
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd out
+          cat ./*.sha256 > SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: legion-b-x86-linux-release
+          path: |
+            out/*.gz
+            out/*.sha256
+            out/*.bzsb01
+            out/*.tar.xz
+            out/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [meta, smoke]
+    if: always() && needs.smoke.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: legion-b-x86-linux-release
+          path: out
+      - name: Publish the fork pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c --ignore-missing SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.gz ./*.sha256 ./*.bzsb01 ./*.tar.xz SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "$TAG" \
+              --notes "blaze for x86_64-unknown-linux-gnu (glibc >= 2.34, no AVX-512), cross-built on ubuntu-24.04-arm by release-build.sh (fork-only, hal2 plan 981 D4). Install: BLAZE_ARCHIVE=blaze-$TAG-x86_64-unknown-linux-gnu.tar.xz sh site/install.sh" \
+              ./*.gz ./*.sha256 ./*.bzsb01 ./*.tar.xz SHA256SUMS
+          fi
+          echo "published https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
