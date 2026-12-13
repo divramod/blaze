@@ -1,0 +1,127 @@
+# Fork-only (divramod/blaze, hal2 plan 978 D2): cross-build blaze for x86_64-pc-windows-msvc on
+# GitHub's ubuntu-24.04-arm by release.yaml's build recipe (.github/scripts/release-build.sh, stage 0
+# the aarch64 Linux release of .github/blaze-cli-version) and publish it as the fork pre-release
+# v<version>-legiona, named as site/install.ps1 -Source github reads it (BLAZE_REPO=divramod/blaze).
+# No R2, no channels, no upstream secrets. The build runs in up to 3 rounds of
+# legion-a-windows-round.yml, each under the 6 h job cap, the store carried between them.
+# Runs on a push of its branch (dispatch needs the workflow on the default branch) or by dispatch.
+name: legion-a-windows
+
+on:
+  push:
+    branches: [legion-a-windows]
+    paths:
+      - ".github/workflows/legion-a-windows*.yml"
+      - ".github/scripts/legion-a-windows-state.sh"
+      - ".github/scripts/release-build.sh"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "blaze version; the pre-release is v<version>-legiona"
+        required: true
+        default: "0.20261212.0"
+        type: string
+
+concurrency:
+  group: legion-a-windows
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        env:
+          VERSION: ${{ inputs.version || '0.20261212.0' }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::invalid version '$VERSION'"; exit 1; }
+          echo "version=$VERSION-legiona" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION-legiona" >> "$GITHUB_OUTPUT"
+          echo "pre-release v$VERSION-legiona of $GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+
+  round-1:
+    needs: [meta]
+    uses: ./.github/workflows/legion-a-windows-round.yml
+    with:
+      round: 1
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  round-2:
+    needs: [meta, round-1]
+    if: needs.round-1.outputs.resume == 'true'
+    uses: ./.github/workflows/legion-a-windows-round.yml
+    with:
+      round: 2
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  round-3:
+    needs: [meta, round-2]
+    if: always() && needs.round-2.outputs.resume == 'true'
+    uses: ./.github/workflows/legion-a-windows-round.yml
+    with:
+      round: 3
+      last: 3
+      version: ${{ needs.meta.outputs.version }}
+
+  publish:
+    needs: [meta, round-1, round-2, round-3]
+    if: always() && (needs.round-1.outputs.done == 'true' || needs.round-2.outputs.done == 'true' || needs.round-3.outputs.done == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: legion-a-windows-assets
+          path: out
+      - name: Check checksums and PE32+ AMD64 headers
+        run: |
+          set -euo pipefail
+          cd out
+          pe_amd64() {
+            local bin=$1 mz off hdr
+            mz=$(od -An -tx1 -N2 "$bin" | tr -d ' \n')
+            off=$(od -An -tu4 -j60 -N4 "$bin" | tr -d ' \n')
+            hdr=$(od -An -tx1 -j"$off" -N26 "$bin" | tr -d ' \n')
+            [[ "$mz" == 4d5a && "${hdr:0:8}" == 50450000 && "${hdr:8:4}" == 6486 && "${hdr:48:4}" == 0b02 ]]
+          }
+          for bin in blaze blaze-launcher blaze-fact-shim; do
+            base="$bin-$TAG-$TARGET.exe"
+            sha256sum -c "$base.gz.sha256"
+            gzip -dc "$base.gz" > "$RUNNER_TEMP/$base"
+            (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/out/$base.sha256")
+            pe_amd64 "$RUNNER_TEMP/$base" || { echo "::error::$base is not a PE32+ AMD64 image"; exit 1; }
+            echo "$base: PE32+ AMD64, $(stat -c %s "$RUNNER_TEMP/$base") bytes" >> "$GITHUB_STEP_SUMMARY"
+          done
+          sha256sum -c "sysroot-$TAG-$TARGET.bzsb01.sha256"
+          cat ./*.sha256 > SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the fork pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.gz ./*.sha256 ./*.bzsb01 SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "$TAG" \
+              --notes "blaze for x86_64-pc-windows-msvc, cross-built on ubuntu-24.04-arm by release-build.sh (fork-only, hal2 plan 978). Install: BLAZE_REPO=divramod/blaze, install.ps1 -Source github -Version ${TAG#v}" \
+              ./*.gz ./*.sha256 ./*.bzsb01 SHA256SUMS
+          fi
+          echo "published https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

@@ -185,7 +185,9 @@ case "$1" in
     cli_targets=("${targets_arr[@]}")
     if [[ "$bootstrap_version" == "blaze 0.20261205.0 ("* ]]; then
       # The installed bootstrap needs a worker cap until the streaming compiler is available.
-      export BLAZE_CORES=16
+      BLAZE_CORES=$(nproc)
+      if (( BLAZE_CORES > 16 )); then BLAZE_CORES=16; fi
+      export BLAZE_CORES
       bounded 600 "$compiler" warm-toolchain --target aarch64-unknown-linux-gnu --stats
       build_targets 12000 blaze-cli blaze aarch64-unknown-linux-gnu
       use_native_compiler

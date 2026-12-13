@@ -1,0 +1,156 @@
+# Fork-only (divramod/blaze, hal2 plan 978 D2): one round of legion-a-windows.yml's cross build.
+# GitHub's ubuntu-24.04-arm (4 vCPU for a public repo) builds blaze-cli twice (aarch64 by stage 0,
+# then x86_64-pc-windows-msvc by that build), more than one 6 h job. A round restores the previous
+# round's blaze store and target/release, runs release.yaml's build recipe under a time budget, and
+# on a timeout saves its state for the next round; any other failure is red.
+name: legion-a-windows-round
+
+on:
+  workflow_call:
+    inputs:
+      round:
+        description: "round number, 1 to last"
+        required: true
+        type: number
+      last:
+        description: "the last round: a timeout here is red"
+        required: true
+        type: number
+      version:
+        description: "BLAZE_RELEASE stamped into the binaries and their asset names"
+        required: true
+        type: string
+    outputs:
+      done:
+        description: "true when this round built, verified and uploaded the Windows assets"
+        value: ${{ jobs.round.outputs.done }}
+      resume:
+        description: "true when this round timed out and saved its state for the next"
+        value: ${{ jobs.round.outputs.resume }}
+
+permissions:
+  contents: read
+
+jobs:
+  round:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done == 'true' }}
+      resume: ${{ steps.verdict.outputs.resume }}
+    env:
+      BLAZE_CORES: all
+      BLAZE_RELEASE: ${{ inputs.version }}
+      RELEASE_TARGETS: aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
+      BUILD_MINUTES: "280"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Free runner disk
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h "$HOME" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "cores: $(nproc), memory: $(free -g | awk '/^Mem:/ {print $2}') GB" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Name this round's state
+        id: state
+        env:
+          ROUND: ${{ inputs.round }}
+        run: |
+          set -euo pipefail
+          {
+            echo "dir=$RUNNER_TEMP/legion-a-windows-state"
+            echo "previous=legion-a-windows-state-$(( ROUND - 1 ))"
+            echo "this=legion-a-windows-state-$ROUND"
+          } >> "$GITHUB_OUTPUT"
+      - if: inputs.round > 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.state.outputs.previous }}
+          path: ${{ steps.state.outputs.dir }}
+      - if: inputs.round > 1
+        name: Restore the previous round's blaze store and target/release
+        env:
+          STATE: ${{ steps.state.outputs.dir }}
+        run: bash .github/scripts/legion-a-windows-state.sh restore "$STATE"
+      - name: Stage 0 version
+        id: stage0
+        run: echo "version=$(tr -d '[:space:]' < .github/blaze-cli-version)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/blaze
+        with:
+          version: ${{ steps.stage0.outputs.version }}
+          warm-toolchain: "false"
+          need-clang: "true"
+          cache-store: "false"
+          save-store: "false"
+      - uses: ./.github/actions/script
+        with:
+          job: release
+          version: ${{ steps.stage0.outputs.version }}
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: Archive library and stage toolchain shelf
+        run: |
+          set -euo pipefail
+          bash .github/scripts/release-build.sh prepare
+          echo "round ${{ inputs.round }}: PINNED $(cat crates/blaze-toolchain/PINNED)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build, verify and archive aarch64 Linux and x86_64 Windows
+        id: build
+        run: |
+          set -uo pipefail
+          rc=0
+          timeout -k 120 "${BUILD_MINUTES}m" bash .github/scripts/release-build.sh build || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          # A skipped step's rc is null, and null == '0' holds in an expression: done is said outright.
+          if (( rc == 0 )); then echo "done=true" >> "$GITHUB_OUTPUT"; fi
+          echo "round ${{ inputs.round }}: release-build.sh build exited $rc" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: legion-a-windows-assets
+          path: |
+            dist/blaze-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/blaze-launcher-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-launcher-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/blaze-fact-shim-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-fact-shim-v${{ inputs.version }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/sysroot-v${{ inputs.version }}-x86_64-pc-windows-msvc.bzsb01*
+          if-no-files-found: error
+          compression-level: 0
+      - if: (steps.build.outputs.rc == '124' || steps.build.outputs.rc == '137') && inputs.round < inputs.last
+        name: Save blaze store and target/release for the next round
+        id: save
+        env:
+          STATE: ${{ steps.state.outputs.dir }}
+        run: bash .github/scripts/legion-a-windows-state.sh save "$STATE"
+      - if: steps.save.outcome == 'success'
+        id: upload-state
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.state.outputs.this }}
+          path: ${{ steps.state.outputs.dir }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Verdict
+        id: verdict
+        if: always()
+        env:
+          RC: ${{ steps.build.outputs.rc }}
+          SAVED: ${{ steps.upload-state.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$RC" == 0 ]]; then
+            echo "resume=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$SAVED" == success ]]; then
+            echo "resume=true" >> "$GITHUB_OUTPUT"
+            echo "round ${{ inputs.round }}: out of time, state saved for round $(( ${{ inputs.round }} + 1 ))" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "resume=false" >> "$GITHUB_OUTPUT"
+            echo "::error::round ${{ inputs.round }}: build exit '${RC:-not run}', no state saved for a next round"
+            exit 1
+          fi
